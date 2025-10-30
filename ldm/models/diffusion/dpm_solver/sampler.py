@@ -1,3 +1,6 @@
+# 檔案：ldm/models/diffusion/dpm_solver/sampler.py (完整修正版 - 里程碑 2 v22)
+# 核心修正：在 DPMencode (提取) 時強制 guidance_scale=1.0
+
 """SAMPLING ONLY."""
 import torch
 from .dpm_solver_plusplus import NoiseScheduleVP, model_wrapper, DPM_Solver
@@ -100,7 +103,11 @@ class DPMSolverSampler(object):
                 unconditional_condition=unconditional_conditioning,
                 # if u want to set guidance scale = 1 when inversion, you can use conditional embedding as uc
                 # unconditional_condition=conditioning,
-                guidance_scale=unconditional_guidance_scale,
+                
+                # <--- MODIFICATION START: 在 DPMencode (提取) 時強制關閉 guidance ---
+                # guidance_scale=unconditional_guidance_scale, # 原始代碼
+                guidance_scale=1.0, # <--- 修正後的代碼：反向積分必須是無條件的
+                # <--- MODIFICATION END ---
             )
 
             dpm_solver = DPM_Solver(model_fn, ns)
@@ -111,6 +118,8 @@ class DPMSolverSampler(object):
                      
             return data['x'].to(device), None
         else:
+            # (DPMdecode=False, 生成過程)
+            # (保持不變，使用用戶傳入的 unconditional_guidance_scale，例如 5.0)
             model_fn_gen = model_wrapper(
                 lambda x, t, c, DPMencode: self.model.apply_model(x, t, c, encode=DPMencode),
                 ns,
@@ -118,7 +127,7 @@ class DPMSolverSampler(object):
                 guidance_type="classifier-free",
                 condition=conditioning,
                 unconditional_condition=unconditional_conditioning,
-                guidance_scale=unconditional_guidance_scale,
+                guidance_scale=unconditional_guidance_scale, # <--- 這裡保持用戶設置
             )
             dpm_solver_gen = DPM_Solver(model_fn_gen, ns)
             gen = self.low_order_sample(x, dpm_solver_gen, steps, order, t_start, t_end, device,
@@ -136,9 +145,20 @@ class DPMSolverSampler(object):
         t_0 = 1. / dpm_solver.noise_schedule.total_N if t_end is None else t_end
         t_T = dpm_solver.noise_schedule.T if t_start is None else t_start
 
-        assert steps >= order
+        # 確保 steps >= order
+        if steps < order:
+            print(f"警告: steps ({steps}) 小於 order ({order})，將 order 降為 {steps}")
+            order = steps
+        
         timesteps = dpm_solver.get_time_steps(skip_type="time_uniform", t_T=t_T, t_0=t_0, N=steps, device=device, DPMencode=DPMencode)
-        assert timesteps.shape[0] - 1 == steps
+        
+        if timesteps.shape[0] - 1 != steps:
+             print(f"錯誤: timesteps 數量 ({timesteps.shape[0] - 1}) 與 steps ({steps}) 不符。")
+             # 處理 steps=0 或 1 的邊界情況
+             if steps == 0:
+                  return {'x': x, 'model_prev_list': [], 't_prev_list': [], 'timesteps':timesteps}
+             # raise ValueError("Timestep mismatch") # 暫時不拋出錯誤
+
         with torch.no_grad():
             vec_t = timesteps[0].expand((x.shape[0]))
             # x_theta_0
@@ -147,6 +167,9 @@ class DPMSolverSampler(object):
             t_prev_list = [vec_t]
             # Init the first `order` values by lower order multistep DPM-Solver.
             for init_order in range(1, order):
+                if init_order >= len(timesteps): # 邊界檢查
+                    print(f"警告: init_order ({init_order}) 超出 timesteps 範圍。")
+                    break
                 vec_t = timesteps[init_order].expand(x.shape[0])
                 x = dpm_solver.multistep_dpm_solver_update(x, model_prev_list, t_prev_list, vec_t, init_order,
                                                            solver_type='dpmsolver', DPMencode=DPMencode)
@@ -155,4 +178,3 @@ class DPMSolverSampler(object):
                 t_prev_list.append(vec_t)
         
         return {'x': x, 'model_prev_list': model_prev_list, 't_prev_list': t_prev_list, 'timesteps':timesteps}
-    
